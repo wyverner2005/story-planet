@@ -4,45 +4,67 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 concurrency:
   group: story-planet-pages
   cancel-in-progress: false
 jobs:
-  deploy:
+  import-source:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import this exact verified static website once
+        if: hashFiles('dist/index.html') == ''
+        env:
+          EXPECTED_MANIFEST_SHA256: 05e277c92ec019247bcf4640c0247cab70a297fdead97eca545932daabb0c0f3
+          EXPECTED_ARCHIVE_SHA256: 3d132c7b901da1d6170d269dfd3301172b69c17c334261465928ea0b6dddea36
+        run: |
+          python3 - <<'PY'
+          import urllib.request, json, pathlib, hashlib, os, io, tarfile, re
+          base = 'https://azul-palace-tw.wyverner.chatgpt.site/migration/'
+          manifest = urllib.request.urlopen(base+'migration-manifest.json', timeout=90).read()
+          assert hashlib.sha256(manifest).hexdigest() == os.environ['EXPECTED_MANIFEST_SHA256']
+          m = json.loads(manifest)
+          chunks = []
+          for part in m['parts']:
+              assert re.fullmatch(r'migration-00[0-5]\.part', part['name'])
+              raw = urllib.request.urlopen(base+part['name'], timeout=120).read()
+              assert hashlib.sha256(raw).hexdigest() == part['sha256']
+              chunks.append(raw)
+          archive = b''.join(chunks)
+          assert hashlib.sha256(archive).hexdigest() == os.environ['EXPECTED_ARCHIVE_SHA256']
+          allowed_roots = {'dist','content','scripts'}
+          allowed_files = {'verify.mjs','README.md','AGENTS.md','migration.json'}
+          with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as t:
+              members = t.getmembers()
+              for member in members:
+                  p = pathlib.PurePosixPath(member.name)
+                  assert not p.is_absolute() and '..' not in p.parts
+                  assert p.parts[0] in allowed_roots or member.name in allowed_files
+                  assert member.isfile() or member.isdir()
+              t.extractall('.', members=members, filter='data')
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- dist content scripts verify.mjs README.md AGENTS.md migration.json
+          git commit -m "Import verified Story Planet source and assets [skip ci]"
+          git push origin HEAD:main
+  deploy:
+    needs: import-source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Restore migration source
-        if: hashFiles('migration-manifest.json') != ''
-        run: |
-          python3 - <<'PY'
-          import json, hashlib, tarfile, io, pathlib
-          root = pathlib.Path('.')
-          m = json.loads((root/'migration-manifest.json').read_text())
-          chunks = []
-          for part in m['parts']:
-              raw = (root/part['name']).read_bytes()
-              assert hashlib.sha256(raw).hexdigest() == part['sha256']
-              chunks.append(raw)
-          archive = b''.join(chunks)
-          assert hashlib.sha256(archive).hexdigest() == m['archive_sha256']
-          with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as t:
-              t.extractall('.', filter='data')
-          for part in m['parts']:
-              (root/part['name']).unlink()
-          (root/'migration-manifest.json').unlink()
-          PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "Restore editable website source and original assets [skip ci]"
-          git push origin HEAD:main
+        with:
+          ref: main
       - name: Validate website
         run: |
           node scripts/verify-feed.mjs
