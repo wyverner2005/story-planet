@@ -1,0 +1,57 @@
+name: Publish Story Planet
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: story-planet-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore migration source
+        if: hashFiles('migration-manifest.json') != ''
+        run: |
+          python3 - <<'PY'
+          import json, hashlib, tarfile, io, pathlib
+          root = pathlib.Path('.')
+          m = json.loads((root/'migration-manifest.json').read_text())
+          chunks = []
+          for part in m['parts']:
+              raw = (root/part['name']).read_bytes()
+              assert hashlib.sha256(raw).hexdigest() == part['sha256']
+              chunks.append(raw)
+          archive = b''.join(chunks)
+          assert hashlib.sha256(archive).hexdigest() == m['archive_sha256']
+          with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as t:
+              t.extractall('.', filter='data')
+          for part in m['parts']:
+              (root/part['name']).unlink()
+          (root/'migration-manifest.json').unlink()
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Restore editable website source and original assets [skip ci]"
+          git push origin HEAD:main
+      - name: Validate website
+        run: |
+          node scripts/verify-feed.mjs
+          node verify.mjs
+          find dist -name '*.js' -not -name '*min.js' -print0 | xargs -0 -n1 node --check
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
